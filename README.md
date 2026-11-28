@@ -36,7 +36,7 @@ Crash / disconnect tracker for FiveM (Qbox). When a player crashes, times out or
    # optional Discord webhook
    set ziks_exitalarm_webhook "https://discord.com/api/webhooks/..."
    ```
-3. Restart the resource. No database needed: the log is stored in resource KVP.
+3. Requires `oxmysql`. The table `ziks_exitalarm_log` is created automatically on start; entries older than 30 days are pruned. Restart the resource.
 
 ## Commands (staff only)
 

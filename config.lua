@@ -1,7 +1,10 @@
 Config = {}
 
 Config.Locale = 'ru' -- 'en' | 'ru'
-Config.LogMax = 200  -- exits kept in the /exitlog history (persistent, resource KVP)
+Config.LogMax = 200  -- exits kept in the /exitlog history (persistent, MySQL)
+
+-- Database table name (prefix is applied automatically by oxmysql if configured)
+Config.DBTable = 'ziks_exitalarm_log'
 
 -- Staff layer (name, ID, reason, severity). ACE names, any match = staff.
 Config.StaffAces = { 'ziks-exitalarm.staff', 'command' }

@@ -7,23 +7,79 @@ local cuffs = {}   -- [src] = true if the character was handcuffed at the last s
 local combatLast = {} -- [src] = GetGameTimer() rate-limit
 local ghosts = {}  -- ordered list of ghost records
 local nextId = 0
-local LOG_KEY = 'ziks_exitalarm:log'
-local logs = {}        -- persistent exit log, oldest first: { id, t, name, char, sid, lic, kind, sev, reason, combatAgo, x, y, z, h }
-do
-    local raw = GetResourceKvpString(LOG_KEY)
-    local ok, t = pcall(function() return raw and json.decode(raw) end)
-    if ok and type(t) == 'table' then logs = t end
-end
-local function saveLog() SetResourceKvp(LOG_KEY, json.encode(logs)) end
-local function logEntry(g)
-    local last = logs[#logs]
+
+-- MySQL-backed exit log: { id, t, name, char, sid, lic, kind, sev, reason, combatAgo, x, y, z, h }
+local LOG_TABLE = Config.DBTable or 'ziks_exitalarm_log'
+
+local logs = {}   -- cached in-memory list of recent logs (oldest first), read from MySQL on ready
+local logReady = false
+
+local function insertLog(g, id)
     logs[#logs + 1] = {
-        id = (last and last.id or 0) + 1, t = g.created, name = g.name, char = g.char, sid = g.sid, lic = g.lic,
+        id = id or ((logs[#logs] and logs[#logs].id or 0) + 1),
+        t = g.created, name = g.name, char = g.char, sid = g.sid, lic = g.lic,
         kind = g.kind, sev = g.sev, reason = g.reason, combatAgo = g.combatAgo, cuffed = g.cuffed or nil,
         x = g.coords.x, y = g.coords.y, z = g.coords.z, h = g.heading,
     }
     while #logs > Config.LogMax do table.remove(logs, 1) end
-    saveLog()
+end
+
+local function deleteOldLogs()
+    local cutoff = os.time() - 30 * 24 * 3600  -- keep 30 days
+    local rows = MySQL.query.await('SELECT id FROM ' .. LOG_TABLE .. ' WHERE t < ? ORDER BY t ASC LIMIT 100', { cutoff })
+    if not rows or #rows == 0 then return end
+    for _, r in ipairs(rows) do
+        MySQL.query.await('DELETE FROM ' .. LOG_TABLE .. ' WHERE id = ?', { r.id })
+    end
+end
+
+local function syncLogsFromDb()
+    local ok, result = pcall(function()
+        return MySQL.query.await('SELECT * FROM (SELECT * FROM ' .. LOG_TABLE .. ' ORDER BY id DESC LIMIT ?) s ORDER BY id ASC', { Config.LogMax })
+    end)
+    if not ok or type(result) ~= 'table' then return false end
+    logs = {}
+    for _, row in ipairs(result) do
+        if type(row) == 'table' then
+            logs[#logs + 1] = {
+                id = tonumber(row.id) or 0, t = tonumber(row.t) or 0, name = row.name, char = row.char, sid = row.sid, lic = row.lic,
+                kind = row.kind, sev = row.sev, reason = row.reason, combatAgo = row.combatAgo, cuffed = (row.cuffed == 1 or row.cuffed == true) or nil,
+                x = tonumber(row.x) or 0, y = tonumber(row.y) or 0, z = tonumber(row.z) or 0, h = tonumber(row.h) or 0,
+            }
+        end
+    end
+    return true
+end
+
+local function saveLog(g)
+    return MySQL.insert.await('INSERT INTO ' .. LOG_TABLE .. ' (t, name, `char`, sid, lic, kind, sev, reason, combatAgo, cuffed, x, y, z, h) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        { g.created, g.name, g.char, g.sid, g.lic, g.kind, g.sev, g.reason, g.combatAgo, g.cuffed or false, g.coords.x, g.coords.y, g.coords.z, g.heading })
+end
+
+local function initDb()
+    MySQL.ready(function()
+        MySQL.query.await('CREATE TABLE IF NOT EXISTS ' .. LOG_TABLE .. ' (' ..
+            'id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, ' ..
+            't BIGINT NOT NULL, ' ..
+            'name VARCHAR(64) NOT NULL, ' ..
+            '`char` VARCHAR(64) NULL, ' ..
+            'sid VARCHAR(32) NOT NULL, ' ..
+            'lic VARCHAR(64) NOT NULL, ' ..
+            'kind VARCHAR(16) NOT NULL, ' ..
+            'sev VARCHAR(16) NOT NULL, ' ..
+            'reason TEXT NULL, ' ..
+            'combatAgo INT NULL, ' ..
+            'cuffed TINYINT(1) NULL DEFAULT 0, ' ..
+            'x DECIMAL(12,3) NOT NULL, ' ..
+            'y DECIMAL(12,3) NOT NULL, ' ..
+            'z DECIMAL(12,3) NOT NULL, ' ..
+            'h FLOAT NOT NULL, ' ..
+            'created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP' ..
+        ') ENGINE=InnoDB')
+        deleteOldLogs()
+        logReady = syncLogsFromDb()
+        if not logReady then print('[ziks-exitalarm] Failed to load exit log from MySQL') end
+    end)
 end
 
 local function isStaff(src)
@@ -97,7 +153,7 @@ local function webhook(g)
     local url = GetConvar(Config.WebhookConvar, '')
     if url == '' then return end
     local content = ('**%s** (%s) [%s] — %s%s\nlicense: `%s`\ncoords: %.1f, %.1f, %.1f\nlast fight: %s%s')
-        :format(g.name, g.char or '-', g.sid, g.kind, g.sev ~= 'normal' and (' / ' .. g.sev) or '',
+        :format(g.name, g.char or '-', g.sid, g.kind, g.sev ~= 'normal' and (' / ' .. g.sev) or '', 
             g.lic, g.coords.x, g.coords.y, g.coords.z,
             g.combatAgo and (g.combatAgo .. 's before drop') or 'none in window',
             g.cuffed and '\n**HANDCUFFED at disconnect**' or '')
@@ -139,7 +195,11 @@ AddEventHandler('playerDropped', function(reason)
         local g = buildGhost(src, reason, kind)
         if g then
             addGhost(g)
-            logEntry(g)
+            if logReady then
+                local ok, id = pcall(saveLog, g)
+                if not ok then print('[ziks-exitalarm] DB insert failed: ' .. tostring(id)) end
+                insertLog(g, ok and id or nil)
+            end
             webhook(g)
         end
     end
@@ -247,4 +307,9 @@ RegisterNetEvent('ziks-exitalarm:tpTo', function(id)
         end
     end
     TriggerClientEvent('ziks-exitalarm:notice', src, L.tp_none)
+end)
+
+-- Kick off DB initialization on resource start.
+AddEventHandler('onResourceStart', function(res)
+    if res == GetCurrentResourceName() then initDb() end
 end)

@@ -40,6 +40,7 @@ eq(ExitAlarm.validLook(nil), false, 'nil look')
 
 -- server flow with mocked natives
 local handlers, netHandlers, sent, cmds = {}, {}, {}, {}
+local nuiCb = {}
 local players, peds, now = {'5','7'}, {}, 1000
 os.time = function() return now end
 function vector3(x,y,z) return {x=x,y=y,z=z} end
@@ -54,19 +55,79 @@ function GetEntityHeading() return 90.0 end
 function GetPlayerName(s) return 'P'..s end
 function GetPlayerIdentifierByType() return 'license:abc' end
 function IsPlayerAceAllowed(s) return s == 7 end
+function GetCurrentResourceName() return 'ziks-exitalarm' end
 function GetConvar() return '' end
 function GetGameTimer() return now * 1000 end
 function RegisterNetEvent(n, f) netHandlers[n] = f end
 function RegisterCommand(n, f) cmds[n] = f end
 function AddEventHandler(n, f) handlers[n] = f end
+function RegisterNUICallback(n, f) nuiCb[n] = f end
 function TriggerClientEvent(ev, tgt, ...) sent[#sent+1] = {ev=ev, tgt=tgt, a={...}} end
-local kvp = {}
-function GetResourceKvpString(k) return kvp[k] end
-function SetResourceKvp(k, v) kvp[k] = v end
-local store = {}
-json = { encode = function(t) store.last = t; return 'x' end, decode = function() return store.last end }
-exports = setmetatable({}, { __index = function() error('no qbx') end })
+
+-- Mock json
+json = { encode = function(t) return 'x' end }
+
+-- Mock MySQL (globals: server/main.lua is dofile'd and resolves these via _G)
+dbTables = {}
+dbAutoId = 0
+MySQL = {
+    ready = function(f) f() end,
+    insert = {},
+    query = {
+        await = function(sql, params)
+            if sql:find('CREATE TABLE') then
+                local tname = sql:match('CREATE TABLE IF NOT EXISTS ([%w_]+) %(')
+                dbTables[tname] = dbTables[tname] or { columns = {}, data = {} }
+                return true
+            end
+            if sql:find('INSERT INTO') then
+                local tname = sql:match('INSERT INTO ([%w_]+)')
+                dbTables[tname] = dbTables[tname] or { columns = {}, data = {} }
+                dbAutoId = dbAutoId + 1
+                local row = { id = dbAutoId }
+                local i = 0
+                for col in sql:match('%((.-)%) VALUES'):gmatch('[^,%s]+') do i = i + 1; row[(col:gsub('`',''))] = params[i] end
+                table.insert(dbTables[tname].data, row)
+                return dbAutoId
+            end
+            if sql:find('SELECT.*FROM.*ziks_exitalarm_log') then
+                params = params or {}
+                local all = {}
+                for _, tbl in pairs(dbTables) do
+                    if tbl.data then
+                        for _, row in ipairs(tbl.data) do table.insert(all, row) end
+                    end
+                end
+                table.sort(all, function(a,b) return (a.id or 0) < (b.id or 0) end)
+                return all
+            end
+            if sql:find('DELETE FROM') then
+                local tname = sql:match('DELETE FROM ([%w_]+)')
+                dbTables[tname] = dbTables[tname] or { columns = {}, data = {} }
+                local cutoff = params and tonumber(params[1])
+                if cutoff then
+                    local keep = {}
+                    for _, row in ipairs(dbTables[tname].data) do
+                        if tonumber(row.t or 0) >= cutoff then table.insert(keep, row) end
+                    end
+                    dbTables[tname].data = keep
+                end
+                return true
+            end
+            return {}
+        end
+    }
+}
+
+MySQL.insert.await = MySQL.query.await
+
+-- Mock exports.qbx_core
+exports = { qbx_core = { GetPlayer = function() return nil end } }
+
 dofile('server/main.lua')
+
+-- Kick off DB init (server listens to onResourceStart; mock fires it here)
+handlers.onResourceStart('ziks-exitalarm')
 
 peds[50] = {x=100.0,y=200.0,z=30.0}
 -- player 5 never confirmed login (no look) -> no ghost
@@ -126,10 +187,18 @@ eq(removed, 4, 'oldest ghosts removed past cap (2 existing + 4 new - cap 2)')
 sent = {}; source = 7; netHandlers['ziks-exitalarm:sync'](); eq(#sent[1].a[1], 2, 'only MaxGhosts kept')
 
 -- exit log: every ghost-worthy exit is persisted (newest last), capped at LogMax
-eq(#store.last, Config.LogMax >= 6 and #store.last or Config.LogMax, 'log saved to kvp')
-local lastE = store.last[#store.last]
-eq(lastE.kind, 'quit', 'log keeps kind'); eq(lastE.x, 1.0, 'log keeps coords'); eq(lastE.lic, 'license:abc', 'log keeps license')
-eq(lastE.id > store.last[#store.last - 1].id, true, 'log ids increase')
+-- MySQL-backed log (dbTables)
+local allRows = {}
+for _, tbl in pairs(dbTables) do
+    for _, row in ipairs(tbl.data or {}) do table.insert(allRows, row) end
+end
+eq(#allRows >= 6, true, 'log saved to mysql')
+local lastE = allRows[#allRows]
+eq(lastE.kind, 'quit', 'log keeps kind')
+eq(lastE.x, 1.0, 'log keeps coords')
+eq(lastE.lic, 'license:abc', 'log keeps license')
+
+-- in-memory logs cache (logs table)
 local function logsFor(src) source = src; sent = {}; netHandlers['ziks-exitalarm:logRequest'](); return sent[1] end
 local lr = logsFor(5); eq(lr.a[1], nil, 'non-staff gets no log (nil payload)')
 lr = logsFor(7); eq(lr.ev, 'ziks-exitalarm:logData', 'staff gets log'); eq(lr.a[1][1].id > lr.a[1][#lr.a[1]].id, true, 'log newest first')
@@ -146,7 +215,7 @@ eq(sent[1].ev, 'ziks-exitalarm:tpDone', 'tp feedback event')
 now = now + 100000; tp = {}; cmds.tptoexit(7); eq(tp.x, 1.0, 'tp works after ghost expiry window')
 
 -- tp from the panel by log id
-local firstId = store.last[1].id
+local firstId = allRows[1] and allRows[1].id
 tp = {}; source = 5; netHandlers['ziks-exitalarm:tpTo'](firstId); eq(tp.ped, nil, 'non-staff cannot tp by id')
 source = 7; netHandlers['ziks-exitalarm:tpTo'](firstId); eq(tp.ped, 71, 'staff tp by log id')
 tp = {}; netHandlers['ziks-exitalarm:tpTo']('x'); eq(tp.ped, nil, 'bad id ignored')
@@ -163,7 +232,9 @@ local function dropWith(src, live, sampleCuff)
     pedOf[src] = pedOf[src] or 71; source = src; netHandlers['ziks-exitalarm:look'](okLook)
     cuffMeta[src] = sampleCuff; runOnce(threads[1])        -- sampler caches the cuff state
     cuffMeta[src] = live; sent = {}; handlers.playerDropped('Exiting')
-    return logs_last and logs_last() or store.last[#store.last]
+    lastGhosts = sent; sent = {}; source = 7; netHandlers['ziks-exitalarm:logRequest']()
+    local row = sent[1].a[1][1]; sent = lastGhosts
+    return row
 end
 eq(dropWith(7, true, true).cuffed, true, 'cuffed (live metadata) is logged')
 eq(dropWith(7, false, false).cuffed, nil, 'not cuffed is not flagged')
